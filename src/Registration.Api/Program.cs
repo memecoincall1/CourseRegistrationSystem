@@ -1,6 +1,8 @@
 using Grpc.Core;
 using Microsoft.EntityFrameworkCore;
 using Registration.Api.Data;
+using Registration.Api.Messaging;
+using Shared.Contracts.Events;
 using Shared.Contracts.Grpc;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -12,6 +14,8 @@ builder.Services.AddGrpcClient<CapacityGrpc.CapacityGrpcClient>(o =>
 {
     o.Address = new Uri(builder.Configuration["GrpcSettings:CapacityUrl"] ?? "http://localhost:5001");
 });
+
+builder.Services.AddSingleton<RabbitMqPublisher>();
 
 var app = builder.Build();
 
@@ -44,23 +48,22 @@ app.MapGet("/courses/{id:guid}", async (Guid id, CapacityGrpc.CapacityGrpcClient
     }
 });
 
-// 3. Đăng ký lớp học phần
+// 3. Đăng ký lớp học phần + Phát sự kiện RegistrationCreated
 app.MapPost("/registrations", async (
     CreateRegistrationRequest req,
     RegistrationDbContext db,
     CapacityGrpc.CapacityGrpcClient grpcClient,
+    RabbitMqPublisher publisher,
     ILogger<Program> logger) =>
 {
     if (string.IsNullOrWhiteSpace(req.StudentId))
         return Results.BadRequest(new { message = "StudentId không được để trống." });
 
-    // Kiểm tra trùng đăng ký
     var exists = await db.Registrations.AnyAsync(r =>
         r.StudentId == req.StudentId && r.CourseId == req.CourseId && r.Status == "Active");
     if (exists)
         return Results.Conflict(new { message = "Sinh viên đã đăng ký lớp học phần này rồi." });
 
-    // Lấy thông tin lớp để kiểm tra tồn tại & lấy mã lớp
     CourseReply courseInfo;
     try
     {
@@ -71,7 +74,6 @@ app.MapPost("/registrations", async (
         return Results.NotFound(new { message = "Lớp học phần không tồn tại." });
     }
 
-    // Gọi gRPC giữ chỗ
     var reserveReply = await grpcClient.ReserveSeatAsync(new SeatRequest
     {
         CourseId = req.CourseId.ToString(),
@@ -98,14 +100,23 @@ app.MapPost("/registrations", async (
     }
     catch (Exception ex)
     {
-        // Bù trừ phân tán: Trả lại chỗ bên Capacity Service nếu lưu DB thất bại
         logger.LogError(ex, "Lỗi lưu DB đăng ký, tiến hành hoàn chỗ cho lớp {CourseId}", req.CourseId);
         await grpcClient.ReleaseSeatAsync(new SeatRequest { CourseId = req.CourseId.ToString(), StudentId = req.StudentId });
         return Results.Problem("Lỗi hệ thống khi lưu đăng ký.");
     }
 
-    logger.LogInformation("SV {StudentId} đăng ký thành công lớp {Code}. Còn {Seats} chỗ.",
-        registration.StudentId, registration.CourseCode, reserveReply.RemainingSeats);
+    // Phát sự kiện lên RabbitMQ
+    var evt = new RegistrationChangedEvent(
+        EventId: Guid.NewGuid(),
+        EventType: "RegistrationCreated",
+        RegistrationId: registration.Id,
+        StudentId: registration.StudentId,
+        CourseId: registration.CourseId,
+        CourseCode: registration.CourseCode,
+        RemainingSeats: reserveReply.RemainingSeats,
+        TimestampUtc: DateTime.UtcNow
+    );
+    await publisher.PublishAsync(evt);
 
     return Results.Created($"/registrations/{registration.Id}", new
     {
@@ -114,12 +125,12 @@ app.MapPost("/registrations", async (
     });
 });
 
-// 4. Hủy đăng ký lớp học phần
+// 4. Hủy đăng ký lớp học phần + Phát sự kiện RegistrationCancelled
 app.MapDelete("/registrations/{id:guid}", async (
     Guid id,
     RegistrationDbContext db,
     CapacityGrpc.CapacityGrpcClient grpcClient,
-    ILogger<Program> logger) =>
+    RabbitMqPublisher publisher) =>
 {
     var reg = await db.Registrations.FirstOrDefaultAsync(r => r.Id == id && r.Status == "Active");
     if (reg is null)
@@ -134,8 +145,17 @@ app.MapDelete("/registrations/{id:guid}", async (
         StudentId = reg.StudentId
     });
 
-    logger.LogInformation("SV {StudentId} đã hủy lớp {Code}. Còn {Seats} chỗ.",
-        reg.StudentId, reg.CourseCode, releaseReply.RemainingSeats);
+    var evt = new RegistrationChangedEvent(
+        EventId: Guid.NewGuid(),
+        EventType: "RegistrationCancelled",
+        RegistrationId: reg.Id,
+        StudentId: reg.StudentId,
+        CourseId: reg.CourseId,
+        CourseCode: reg.CourseCode,
+        RemainingSeats: releaseReply.RemainingSeats,
+        TimestampUtc: DateTime.UtcNow
+    );
+    await publisher.PublishAsync(evt);
 
     return Results.Ok(new
     {
